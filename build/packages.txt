@@ -46,3 +46,6 @@ iproute2
 git
 procps
 htop
+
+# Scripting runtime
+python3
