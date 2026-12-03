@@ -30,7 +30,7 @@ if [ "$ROOTFS_TARGET" = minimal ]; then
     apt-get install -y --no-install-recommends python3 gcc g++ binutils >/dev/null
 else
     # Repo indexing & GPG signing tools stay in the outer container.
-    apt-get install -y --no-install-recommends python3 apt-utils gpg gpgv >/dev/null
+    apt-get install -y --no-install-recommends python3 apt-utils gpg gpg-agent gpgv >/dev/null
 fi
 
 BASE_URL="https://cdimage.ubuntu.com/ubuntu-base/releases/${UBUNTU_VERSION}/release"
