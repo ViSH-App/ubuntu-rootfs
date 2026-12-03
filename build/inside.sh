@@ -11,7 +11,7 @@ set -eu
 : "${OUT_NAME:?}"
 : "${OUT_NAME_ZSTD:?}"
 AOT_SNAPSHOT_TAG="${AOT_SNAPSHOT_TAG:-}"
-AOT_REPO_BASE_URL="${AOT_REPO_BASE_URL:-https://repo.vishapp.dev/ubuntu-aot}"
+REPO_BASE_URL="${REPO_BASE_URL:-https://repo.vishapp.dev/ubuntu}"
 
 ROOTFS_TARGET="${ROOTFS_TARGET:-default}"
 case "$ROOTFS_TARGET" in default|minimal) ;; *) exit 1 ;; esac
@@ -159,7 +159,7 @@ if [ -n "$AOT_SNAPSHOT_TAG" ]; then
     mkdir -p "$REPO_OUT/pool"
 
     mkdir -p "$TARGET/usr/share/keyrings"
-    install -m 0644 /build/vish-aot.gpg "$TARGET/usr/share/keyrings/vish-aot.gpg"
+    install -m 0644 /build/vish-repo.gpg "$TARGET/usr/share/keyrings/vish-repo.gpg"
 
     echo ">> Resolving AOT packages and companion -dev packages"
     python3 - "$TARGET" /build/aot-patterns.txt "$WORK/aot-pkgs.txt" "$WORK/repo-pkgs.txt" <<'PY'
@@ -311,49 +311,49 @@ PY
         apt-ftparchive packages pool | gzip -9c > Packages.gz
         apt-ftparchive \
             -o APT::FTPArchive::Release::Origin="ViSH" \
-            -o APT::FTPArchive::Release::Label="ViSH-AOT" \
+            -o APT::FTPArchive::Release::Label="ViSH" \
             -o APT::FTPArchive::Release::Codename="$CODENAME" \
             -o APT::FTPArchive::Release::Architectures="${DEB_ARCH}" \
             release . > "$WORK/Release"
         mv "$WORK/Release" Release
     )
 
-    if [ -f /run/secrets/vish-aot-gpg.asc ]; then
+    if [ -f /run/secrets/vish-repo-gpg.asc ]; then
         echo ">> Signing Release (InRelease + Release.gpg)"
         GPG_TMP=$(mktemp -d /tmp/vgpg.XXXXXX)
         chmod 700 "$GPG_TMP"
-        GNUPGHOME="$GPG_TMP" gpg --batch --import /run/secrets/vish-aot-gpg.asc
+        GNUPGHOME="$GPG_TMP" gpg --batch --import /run/secrets/vish-repo-gpg.asc
         GNUPGHOME="$GPG_TMP" gpg --batch --yes --digest-algo SHA256 \
             --clearsign -o "$REPO_OUT/InRelease" "$REPO_OUT/Release"
         GNUPGHOME="$GPG_TMP" gpg --batch --yes --digest-algo SHA256 \
             -abs -o "$REPO_OUT/Release.gpg" "$REPO_OUT/Release"
         rm -rf "$GPG_TMP"
     else
-        echo ">> WARNING: /run/secrets/vish-aot-gpg.asc not mounted; Release left unsigned (local build only)" >&2
+        echo ">> WARNING: /run/secrets/vish-repo-gpg.asc not mounted; Release left unsigned (local build only)" >&2
     fi
 
-    AOT_REPO_URL="${AOT_REPO_BASE_URL}/${UBUNTU_VERSION}/${AOT_SNAPSHOT_TAG}"
-    cat > "$TARGET/etc/apt/sources.list.d/vish-aot.sources" <<EOF
+    VISH_REPO_URL="${REPO_BASE_URL}/${UBUNTU_VERSION}/${AOT_SNAPSHOT_TAG}"
+    cat > "$TARGET/etc/apt/sources.list.d/vish.sources" <<EOF
 Types: deb
-URIs: ${AOT_REPO_URL}
+URIs: ${VISH_REPO_URL}
 Suites: ./
 Architectures: ${DEB_ARCH}
-Signed-By: /usr/share/keyrings/vish-aot.gpg
+Signed-By: /usr/share/keyrings/vish-repo.gpg
 EOF
-    chmod 0644 "$TARGET/etc/apt/sources.list.d/vish-aot.sources"
+    chmod 0644 "$TARGET/etc/apt/sources.list.d/vish.sources"
 
     mkdir -p "$TARGET/etc/apt/preferences.d"
-    cat > "$TARGET/etc/apt/preferences.d/10-vish-aot" <<'EOF'
+    cat > "$TARGET/etc/apt/preferences.d/10-vish" <<'EOF'
 Package: *
-Pin: release o=ViSH, l=ViSH-AOT
+Pin: release o=ViSH, l=ViSH
 Pin-Priority: 1000
 EOF
-    chmod 0644 "$TARGET/etc/apt/preferences.d/10-vish-aot"
+    chmod 0644 "$TARGET/etc/apt/preferences.d/10-vish"
 
     mkdir -p "$TARGET/.vish"
-    cut -d= -f1 "$WORK/aot-pkgs.txt" | LC_ALL=C sort -u > "$TARGET/.vish/aot-locked-packages"
-    printf '%s\n' "$AOT_SNAPSHOT_TAG" > "$TARGET/.vish/aot-snapshot"
-    chmod 0644 "$TARGET/.vish/aot-locked-packages" "$TARGET/.vish/aot-snapshot"
+    cut -d= -f1 "$WORK/aot-pkgs.txt" | LC_ALL=C sort -u > "$TARGET/.vish/locked-packages"
+    printf '%s\n' "$AOT_SNAPSHOT_TAG" > "$TARGET/.vish/repo-snapshot"
+    chmod 0644 "$TARGET/.vish/locked-packages" "$TARGET/.vish/repo-snapshot"
 fi
 
 # Kernel release reported by `uname -r`. The guest kernel reads

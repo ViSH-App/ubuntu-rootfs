@@ -19,7 +19,7 @@ UBUNTU_VERSION="${UBUNTU_VERSION:-26.04}"
 # https://cdimage.ubuntu.com/ubuntu-base/releases/$UBUNTU_VERSION/release/
 UBUNTU_BASE_VERSION="${UBUNTU_BASE_VERSION:-26.04.1}"
 AOT_SNAPSHOT_TAG="${AOT_SNAPSHOT_TAG:-v${UBUNTU_VERSION}-$(date -u +%Y%m%d-%H%M%S)}"
-AOT_REPO_BASE_URL="${AOT_REPO_BASE_URL:-https://repo.vishapp.dev/ubuntu-aot}"
+REPO_BASE_URL="${REPO_BASE_URL:-https://repo.vishapp.dev/ubuntu}"
 
 case "$ARCH" in
   aarch64) DOCKER_PLATFORM="linux/arm64"; DEB_ARCH="arm64" ;;
@@ -52,13 +52,13 @@ cleanup() {
 trap cleanup EXIT
 
 if [ -n "${UBUNTU_REPO_GPG_KEY_FILE:-}" ]; then
-  DOCKER_KEY_ARGS=(-v "${UBUNTU_REPO_GPG_KEY_FILE}:/run/secrets/vish-aot-gpg.asc:ro")
+  DOCKER_KEY_ARGS=(-v "${UBUNTU_REPO_GPG_KEY_FILE}:/run/secrets/vish-repo-gpg.asc:ro")
 elif [ -n "${UBUNTU_REPO_GPG_KEY:-}" ]; then
   KEY_TMP="$(mktemp -d)"
   chmod 700 "$KEY_TMP"
-  printf '%s\n' "$UBUNTU_REPO_GPG_KEY" > "$KEY_TMP/vish-aot-gpg.asc"
-  chmod 600 "$KEY_TMP/vish-aot-gpg.asc"
-  DOCKER_KEY_ARGS=(-v "$KEY_TMP/vish-aot-gpg.asc:/run/secrets/vish-aot-gpg.asc:ro")
+  printf '%s\n' "$UBUNTU_REPO_GPG_KEY" > "$KEY_TMP/vish-repo-gpg.asc"
+  chmod 600 "$KEY_TMP/vish-repo-gpg.asc"
+  DOCKER_KEY_ARGS=(-v "$KEY_TMP/vish-repo-gpg.asc:/run/secrets/vish-repo-gpg.asc:ro")
 fi
 
 echo ">> Building $OUT_NAME, $OUT_NAME_ZSTD (ubuntu-base $UBUNTU_BASE_VERSION, $ARCH on $DOCKER_PLATFORM, tag $AOT_SNAPSHOT_TAG)"
@@ -75,7 +75,7 @@ docker run --rm --platform "$DOCKER_PLATFORM" \
   -e OUT_NAME="$OUT_NAME" \
   -e OUT_NAME_ZSTD="$OUT_NAME_ZSTD" \
   -e AOT_SNAPSHOT_TAG="$AOT_SNAPSHOT_TAG" \
-  -e AOT_REPO_BASE_URL="$AOT_REPO_BASE_URL" \
+  -e REPO_BASE_URL="$REPO_BASE_URL" \
   "ubuntu:${UBUNTU_VERSION}" \
   /build/inside.sh
 
