@@ -90,6 +90,10 @@ chroot "$TARGET" env DEBIAN_FRONTEND=noninteractive apt-get update
 # shellcheck disable=SC2086
 chroot "$TARGET" env DEBIAN_FRONTEND=noninteractive \
     apt-get install -y --no-install-recommends $PACKAGES
+# Align base packages (e.g. libc6 from ubuntu-base) with the live archive so
+# security fixes are included and `apt-get download` can mirror exact versions.
+chroot "$TARGET" env DEBIAN_FRONTEND=noninteractive \
+    apt-get upgrade -y --no-install-recommends
 
 if [ "$ROOTFS_TARGET" = minimal ]; then
     exec /build/minimal.sh "$TARGET" "$WORK"
