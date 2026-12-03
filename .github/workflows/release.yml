@@ -8,11 +8,11 @@ on:
   workflow_dispatch:
     inputs:
       ubuntu_version:
-        description: "Which release to build (all = every entry in the plan job)."
+        description: "Which release to build."
         required: false
         type: choice
-        default: all
-        options: [all, "24.04", "26.04"]
+        default: "26.04"
+        options: ["26.04"]
 
 # No scheduled rebuild on purpose: the app pins a specific release tag and
 # sha256 in its rootfs catalog, so releases must stay downloadable forever and
@@ -29,8 +29,6 @@ jobs:
   # One entry per Ubuntu release this repo publishes. `base` is the point
   # release of the ubuntu-base tarball under
   # https://cdimage.ubuntu.com/ubuntu-base/releases/<version>/release/.
-  # Every release gets its own GitHub release (tag v<version>-…); the app
-  # pins each tag and sha256 separately.
   plan:
     name: Plan
     # GitHub-hosted (ships jq), like the build job.
@@ -39,17 +37,13 @@ jobs:
       releases: ${{ steps.plan.outputs.releases }}
     steps:
       - id: plan
-        env:
-          ONLY: ${{ github.event.inputs.ubuntu_version || 'all' }}
         run: |
           set -euo pipefail
-          all='[{"version":"24.04","base":"24.04.4","latest":"false"},{"version":"26.04","base":"26.04.1","latest":"true"}]'
-          if [ "$ONLY" = all ]; then
-            releases=$all
-          else
-            releases=$(printf '%s' "$all" | jq -c --arg v "$ONLY" '[.[] | select(.version == $v)]')
-          fi
-          test "$(printf '%s' "$releases" | jq length)" -gt 0
+          DATE=$(date -u +%Y%m%d-%H%M%S)
+          TAG="v26.04-${DATE}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          NAME="Ubuntu 26.04.1 (aarch64, default + minimal) — ${DATE} UTC"
+          releases=$(jq -cn --arg tag "$TAG" --arg name "$NAME" \
+            '[{"version":"26.04","base":"26.04.1","latest":"true","tag":$tag,"name":$name}]')
           echo "releases=$releases" >> "$GITHUB_OUTPUT"
 
   build:
@@ -68,11 +62,30 @@ jobs:
       ARCH: aarch64
       UBUNTU_VERSION: ${{ matrix.ubuntu.version }}
       UBUNTU_BASE_VERSION: ${{ matrix.ubuntu.base }}
+      AOT_SNAPSHOT_TAG: ${{ matrix.ubuntu.tag }}
     steps:
       - uses: actions/checkout@v6
 
       - name: Build rootfs
+        env:
+          UBUNTU_REPO_GPG_KEY: ${{ secrets.UBUNTU_REPO_GPG_KEY }}
         run: ./build/build.sh
+
+      - name: Publish AOT APT repository to Cloudflare R2
+        if: ${{ matrix.target == 'default' }}
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+        run: |
+          set -euo pipefail
+          aws s3 sync dist/aot-repo/ "s3://${R2_BUCKET}/ubuntu-aot/${UBUNTU_VERSION}/${AOT_SNAPSHOT_TAG}/" \
+            --endpoint-url "${R2_ENDPOINT}" \
+            --cache-control "public, max-age=31536000, immutable"
+          curl -fsI "https://repo.vishapp.dev/ubuntu-aot/${UBUNTU_VERSION}/${AOT_SNAPSHOT_TAG}/InRelease"
+          rm -rf dist/aot-repo
 
       - name: Upload verified rootfs
         uses: actions/upload-artifact@v4
@@ -121,19 +134,12 @@ jobs:
           sha256sum -c ubuntu-aarch64-minimal-rootfs.manifest.json.sha256
           test "$(find . -maxdepth 1 -type f | wc -l)" -eq 10
 
-      - name: Compute release tag
-        id: meta
-        run: |
-          DATE=$(date -u +%Y%m%d-%H%M%S)
-          echo "tag=v${UBUNTU_VERSION}-${DATE}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
-          echo "name=Ubuntu ${UBUNTU_BASE_VERSION} (aarch64, default + minimal) — ${DATE} UTC" >> "$GITHUB_OUTPUT"
-
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v3
         with:
-          tag_name: ${{ steps.meta.outputs.tag }}
+          tag_name: ${{ matrix.ubuntu.tag }}
           target_commitish: ${{ github.sha }}
-          name: ${{ steps.meta.outputs.name }}
+          name: ${{ matrix.ubuntu.name }}
           make_latest: ${{ matrix.ubuntu.latest }}
           generate_release_notes: true
           fail_on_unmatched_files: true

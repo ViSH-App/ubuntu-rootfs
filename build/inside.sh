@@ -10,6 +10,8 @@ set -eu
 : "${DEB_ARCH:?}"
 : "${OUT_NAME:?}"
 : "${OUT_NAME_ZSTD:?}"
+AOT_SNAPSHOT_TAG="${AOT_SNAPSHOT_TAG:-}"
+AOT_REPO_BASE_URL="${AOT_REPO_BASE_URL:-https://repo.vishapp.dev/ubuntu-aot}"
 
 ROOTFS_TARGET="${ROOTFS_TARGET:-default}"
 case "$ROOTFS_TARGET" in default|minimal) ;; *) exit 1 ;; esac
@@ -26,6 +28,9 @@ apt-get install -y --no-install-recommends ca-certificates curl tar zstd >/dev/n
 if [ "$ROOTFS_TARGET" = minimal ]; then
     # Build/verification tools stay in the outer container, never in the payload.
     apt-get install -y --no-install-recommends python3 gcc g++ binutils >/dev/null
+else
+    # Repo indexing & GPG signing tools stay in the outer container.
+    apt-get install -y --no-install-recommends python3 apt-utils gpg gpgv >/dev/null
 fi
 
 BASE_URL="https://cdimage.ubuntu.com/ubuntu-base/releases/${UBUNTU_VERSION}/release"
@@ -139,6 +144,212 @@ if ls "$LISTS" | grep -qE '_i18n_Translation-|_restricted_'; then
     echo "apt fetched a translation/restricted index despite the trim:" >&2
     ls "$LISTS" | grep -E '_i18n_Translation-|_restricted_' >&2
     exit 1
+fi
+
+# Build and sign the matching AOT APT repository (for repo.vishapp.dev) and
+# configure the rootfs to prefer it at Pin-Priority 1000 so `apt upgrade` never
+# overwrites AOT-accelerated packages and `-dev` installs stay version-aligned.
+if [ -n "$AOT_SNAPSHOT_TAG" ]; then
+    REPO_OUT="/out/aot-repo"
+    rm -rf "$REPO_OUT"
+    mkdir -p "$REPO_OUT/pool"
+
+    mkdir -p "$TARGET/usr/share/keyrings"
+    install -m 0644 /build/vish-aot.gpg "$TARGET/usr/share/keyrings/vish-aot.gpg"
+
+    echo ">> Resolving AOT packages and companion -dev packages"
+    python3 - "$TARGET" /build/aot-patterns.txt "$WORK/aot-pkgs.txt" "$WORK/repo-pkgs.txt" <<'PY'
+import fnmatch, glob, os, posixpath, re, sys
+
+target, patterns_path, aot_out, repo_out = sys.argv[1:5]
+
+patterns = []
+with open(patterns_path, encoding="utf-8") as f:
+    for line in f:
+        s = line.strip()
+        if s and not s.startswith("#"):
+            patterns.append(s)
+
+# Map installed files -> dpkg package name (strip :arch suffix for apt-get).
+file_to_pkg = {}
+info_dir = os.path.join(target, "var/lib/dpkg/info")
+for list_path in sorted(glob.glob(os.path.join(info_dir, "*.list"))):
+    pkg = os.path.basename(list_path)[:-len(".list")]
+    pkg_base = pkg.split(":", 1)[0]
+    with open(list_path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            p = line.strip().lstrip("/")
+            if not p:
+                continue
+            file_to_pkg[p] = pkg_base
+            if not p.startswith("usr/"):
+                file_to_pkg["usr/" + p] = pkg_base
+
+# Parse /var/lib/dpkg/status for exact version and Source package name.
+pkg_ver = {}
+pkg_src = {}
+status_path = os.path.join(target, "var/lib/dpkg/status")
+with open(status_path, encoding="utf-8", errors="replace") as f:
+    for stanza in f.read().split("\n\n"):
+        pkg = ver = src = None
+        for line in stanza.splitlines():
+            if line.startswith("Package: "):
+                pkg = line[9:].strip()
+            elif line.startswith("Version: "):
+                ver = line[9:].strip()
+            elif line.startswith("Source: "):
+                src = line[8:].strip().split()[0]
+        if pkg and ver:
+            pkg_ver[pkg] = ver
+            pkg_src[pkg] = src or pkg
+
+matched_patterns = {p: False for p in patterns}
+aot_pkgs = {}
+aot_sources = set()
+
+for rel, pkg in file_to_pkg.items():
+    hits = [p for p in patterns if fnmatch.fnmatch(rel, p)]
+    if not hits:
+        continue
+    full = os.path.join(target, rel)
+    if not os.path.isfile(full) or os.path.islink(full):
+        continue
+    with open(full, "rb") as ef:
+        if ef.read(4) != b"\x7fELF":
+            continue
+    for p in hits:
+        matched_patterns[p] = True
+    if pkg not in pkg_ver:
+        raise SystemExit(f"ERROR: package {pkg} owning {rel} missing from dpkg status")
+    aot_pkgs[pkg] = pkg_ver[pkg]
+    aot_sources.add(pkg_src[pkg])
+
+missing = [p for p, ok in matched_patterns.items() if not ok]
+if missing:
+    raise SystemExit(f"ERROR: unmatched AOT ELF patterns in rootfs: {missing}")
+
+# Collect same-source companion packages (especially -dev and exact-version
+# runtime peers like libc-bin, libc6-dev, libssl-dev, libstdc++-*-dev,
+# python3.*-dev) from apt's Packages lists so `apt install build-essential`
+# resolves against the AOT-pinned versions cleanly.
+skip_suffixes = ("-doc", "-dbg", "-dbgsym", "-udeb", "-examples", "-testsuite", "-source", "-locale", "-locales")
+repo_pkgs = dict(aot_pkgs)
+src_target_vers = {}
+for ap, av in aot_pkgs.items():
+    src_target_vers.setdefault(pkg_src[ap], set()).add(av)
+
+for list_file in sorted(glob.glob(os.path.join(target, "var/lib/apt/lists/*_Packages"))):
+    with open(list_file, encoding="utf-8", errors="replace") as f:
+        for stanza in f.read().split("\n\n"):
+            pkg = ver = src = deps = None
+            for line in stanza.splitlines():
+                if line.startswith("Package: "):
+                    pkg = line[9:].strip()
+                elif line.startswith("Version: "):
+                    ver = line[9:].strip()
+                elif line.startswith("Source: "):
+                    src = line[8:].strip().split()[0]
+                elif line.startswith("Depends: "):
+                    deps = line[9:]
+            if not pkg or not ver:
+                continue
+            src = src or pkg
+            if src not in aot_sources:
+                continue
+            if pkg in aot_pkgs:
+                continue
+            if pkg.endswith(skip_suffixes):
+                continue
+            # Prefer exact installed version (if installed) or exact source version
+            # matching the AOT package so we never pick a stale release-pocket -dev
+            # when an -updates/-security version is installed.
+            if pkg in pkg_ver:
+                if ver == pkg_ver[pkg]:
+                    repo_pkgs[pkg] = ver
+                continue
+            include = pkg.endswith("-dev")
+            if not include and deps:
+                for ap, av in aot_pkgs.items():
+                    if f"{ap} (= {av})" in deps:
+                        include = True
+                        break
+            if not include:
+                continue
+            if ver in src_target_vers.get(src, ()):
+                repo_pkgs[pkg] = ver
+            elif pkg not in repo_pkgs:
+                repo_pkgs[pkg] = ver
+
+with open(aot_out, "w", encoding="utf-8") as f:
+    for pkg in sorted(aot_pkgs):
+        f.write(f"{pkg}={aot_pkgs[pkg]}\n")
+
+with open(repo_out, "w", encoding="utf-8") as f:
+    for pkg in sorted(repo_pkgs):
+        f.write(f"{pkg}={repo_pkgs[pkg]}\n")
+
+print(f">> AOT packages: {len(aot_pkgs)}, total mirrored repo packages (with companions/-dev): {len(repo_pkgs)}")
+PY
+
+    echo ">> Downloading AOT + companion .deb packages into $REPO_OUT/pool"
+    mkdir -p "$TARGET/tmp/aot-repo-pool"
+    chmod 1777 "$TARGET/tmp/aot-repo-pool"
+    # shellcheck disable=SC2046
+    chroot "$TARGET" sh -eu -c 'cd /tmp/aot-repo-pool && apt-get download "$@"' _ $(cat "$WORK/repo-pkgs.txt")
+    mv "$TARGET/tmp/aot-repo-pool"/*.deb "$REPO_OUT/pool/"
+    rmdir "$TARGET/tmp/aot-repo-pool"
+
+    echo ">> Indexing AOT APT repository"
+    CODENAME=$(sed -n 's/^VERSION_CODENAME=//p' "$TARGET/etc/os-release" | head -n 1)
+    [ -n "$CODENAME" ] || CODENAME="resolute"
+    (
+        cd "$REPO_OUT"
+        apt-ftparchive packages pool | gzip -9c > Packages.gz
+        apt-ftparchive \
+            -o APT::FTPArchive::Release::Origin="ViSH" \
+            -o APT::FTPArchive::Release::Label="ViSH-AOT" \
+            -o APT::FTPArchive::Release::Codename="$CODENAME" \
+            -o APT::FTPArchive::Release::Architectures="${DEB_ARCH}" \
+            release . > "$WORK/Release"
+        mv "$WORK/Release" Release
+    )
+
+    if [ -f /run/secrets/vish-aot-gpg.asc ]; then
+        echo ">> Signing Release (InRelease + Release.gpg)"
+        GPG_TMP=$(mktemp -d /tmp/vgpg.XXXXXX)
+        chmod 700 "$GPG_TMP"
+        GNUPGHOME="$GPG_TMP" gpg --batch --import /run/secrets/vish-aot-gpg.asc
+        GNUPGHOME="$GPG_TMP" gpg --batch --yes --digest-algo SHA256 \
+            --clearsign -o "$REPO_OUT/InRelease" "$REPO_OUT/Release"
+        GNUPGHOME="$GPG_TMP" gpg --batch --yes --digest-algo SHA256 \
+            -abs -o "$REPO_OUT/Release.gpg" "$REPO_OUT/Release"
+        rm -rf "$GPG_TMP"
+    else
+        echo ">> WARNING: /run/secrets/vish-aot-gpg.asc not mounted; Release left unsigned (local build only)" >&2
+    fi
+
+    AOT_REPO_URL="${AOT_REPO_BASE_URL}/${UBUNTU_VERSION}/${AOT_SNAPSHOT_TAG}"
+    cat > "$TARGET/etc/apt/sources.list.d/vish-aot.sources" <<EOF
+Types: deb
+URIs: ${AOT_REPO_URL}
+Suites: ./
+Architectures: ${DEB_ARCH}
+Signed-By: /usr/share/keyrings/vish-aot.gpg
+EOF
+    chmod 0644 "$TARGET/etc/apt/sources.list.d/vish-aot.sources"
+
+    mkdir -p "$TARGET/etc/apt/preferences.d"
+    cat > "$TARGET/etc/apt/preferences.d/10-vish-aot" <<'EOF'
+Package: *
+Pin: release o=ViSH, l=ViSH-AOT
+Pin-Priority: 1000
+EOF
+    chmod 0644 "$TARGET/etc/apt/preferences.d/10-vish-aot"
+
+    mkdir -p "$TARGET/.vish"
+    cut -d= -f1 "$WORK/aot-pkgs.txt" | LC_ALL=C sort -u > "$TARGET/.vish/aot-locked-packages"
+    printf '%s\n' "$AOT_SNAPSHOT_TAG" > "$TARGET/.vish/aot-snapshot"
+    chmod 0644 "$TARGET/.vish/aot-locked-packages" "$TARGET/.vish/aot-snapshot"
 fi
 
 # Kernel release reported by `uname -r`. The guest kernel reads
