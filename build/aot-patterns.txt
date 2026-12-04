@@ -34,7 +34,7 @@ usr/bin/diff
 usr/bin/ps
 usr/bin/grep
 usr/bin/rg
-usr/bin/fdfind
+usr/lib/cargo/bin/fd
 usr/bin/sed
 usr/bin/mawk
 usr/bin/patch
