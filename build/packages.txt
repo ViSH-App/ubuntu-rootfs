@@ -24,6 +24,10 @@ file
 less
 unzip
 xz-utils
+ripgrep
+jq
+patch
+fd-find
 
 # Account management and privilege escalation
 sudo

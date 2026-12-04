@@ -33,8 +33,12 @@ usr/bin/xargs
 usr/bin/diff
 usr/bin/ps
 usr/bin/grep
+usr/bin/rg
+usr/bin/fdfind
 usr/bin/sed
 usr/bin/mawk
+usr/bin/patch
+usr/bin/jq
 usr/bin/git
 usr/bin/ssh
 usr/bin/scp
