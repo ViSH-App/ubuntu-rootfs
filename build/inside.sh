@@ -308,7 +308,8 @@ PY
     [ -n "$CODENAME" ] || CODENAME="resolute"
     (
         cd "$REPO_OUT"
-        apt-ftparchive packages pool | gzip -9c > Packages.gz
+        apt-ftparchive packages pool > Packages
+        gzip -9c Packages > Packages.gz
         apt-ftparchive \
             -o APT::FTPArchive::Release::Origin="ViSH" \
             -o APT::FTPArchive::Release::Label="ViSH" \
@@ -331,6 +332,53 @@ PY
     else
         echo ">> WARNING: /run/secrets/vish-repo-gpg.asc not mounted; Release left unsigned (local build only)" >&2
     fi
+
+    echo ">> Verifying AOT APT repository with apt-get"
+    VERIFY_DIR="$WORK/verify-apt"
+    rm -rf "$VERIFY_DIR"
+    mkdir -p "$VERIFY_DIR/sources" "$VERIFY_DIR/lists/partial"
+    if [ -f "$REPO_OUT/InRelease" ]; then
+        cat > "$VERIFY_DIR/sources/vish.sources" <<EOF
+Types: deb
+URIs: file://${REPO_OUT}
+Suites: ./
+Architectures: ${DEB_ARCH}
+Signed-By: /build/vish-repo.gpg
+EOF
+    else
+        cat > "$VERIFY_DIR/sources/vish.sources" <<EOF
+Types: deb
+URIs: file://${REPO_OUT}
+Suites: ./
+Architectures: ${DEB_ARCH}
+Trusted: yes
+EOF
+    fi
+    if ! apt-get \
+        -o APT::Sandbox::User=root \
+        -o Dir::Etc::sourcelist=/dev/null \
+        -o Dir::Etc::sourceparts="$VERIFY_DIR/sources" \
+        -o Dir::State::lists="$VERIFY_DIR/lists" \
+        update > "$VERIFY_DIR/update.log" 2>&1; then
+        cat "$VERIFY_DIR/update.log" >&2
+        exit 1
+    fi
+    cat "$VERIFY_DIR/update.log"
+    if grep -q "Skipping acquire" "$VERIFY_DIR/update.log"; then
+        echo "ERROR: apt-get skipped acquiring Packages from generated AOT repo" >&2
+        exit 1
+    fi
+    FIRST_AOT_PKG=$(head -n 1 "$WORK/aot-pkgs.txt" | cut -d= -f1)
+    FIRST_AOT_VER=$(head -n 1 "$WORK/aot-pkgs.txt" | cut -d= -f2-)
+    apt-cache \
+        -o Dir::Etc::sourcelist=/dev/null \
+        -o Dir::Etc::sourceparts="$VERIFY_DIR/sources" \
+        -o Dir::State::lists="$VERIFY_DIR/lists" \
+        -o Dir::State::status=/dev/null \
+        -o Dir::Cache::pkgcache="" \
+        -o Dir::Cache::srcpkgcache="" \
+        show "${FIRST_AOT_PKG}=${FIRST_AOT_VER}" >/dev/null
+    rm -rf "$VERIFY_DIR"
 
     VISH_REPO_URL="${REPO_BASE_URL}/${UBUNTU_VERSION}/${AOT_SNAPSHOT_TAG}"
     cat > "$TARGET/etc/apt/sources.list.d/vish.sources" <<EOF
